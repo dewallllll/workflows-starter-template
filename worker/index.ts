@@ -1,125 +1,148 @@
-// Export the Workflow and Durable Object classes
-export { MyWorkflow } from "./workflow";
-export { WorkflowStatusDO } from "./durable-object";
-
-/**
- * Main Worker fetch handler
- *
- * Handles API routes and WebSocket upgrade requests for workflow management:
- * - POST /api/workflow/start - Create new workflow instance
- * - GET /api/workflow/status/:id - Get workflow status
- * - POST /api/workflow/event/:id - Send events to workflow
- * - GET /ws - WebSocket connection for real-time updates
- */
 export default {
-	async fetch(request: Request, env: Env): Promise<Response> {
-		const url = new URL(request.url);
-
-		// API: Start a new workflow instance
-		if (url.pathname === "/api/workflow/start" && request.method === "POST") {
-			try {
-				const instance = await env.MY_WORKFLOW.create({
-					params: {
-						timestamp: Date.now(),
-					},
-				});
-
-				return Response.json({
-					instanceId: instance.id,
-					message: "Workflow started successfully",
-				});
-			} catch {
-				return Response.json(
-					{ error: "Failed to start workflow" },
-					{ status: 500 },
-				);
-			}
-		}
-
-		// API: Get workflow status
-		if (url.pathname.startsWith("/api/workflow/status/")) {
-			const instanceId = url.pathname.split("/").pop();
-			if (!instanceId) {
-				return Response.json(
-					{ error: "Instance ID required" },
-					{ status: 400 },
-				);
-			}
-
-			try {
-				const instance = await env.MY_WORKFLOW.get(instanceId);
-				const status = await instance.status();
-				return Response.json(status);
-			} catch {
-				return Response.json(
-					{ error: "Failed to get workflow status" },
-					{ status: 500 },
-				);
-			}
-		}
-
-		// API: Send event to workflow instance
-		if (
-			url.pathname.startsWith("/api/workflow/event/") &&
-			request.method === "POST"
-		) {
-			const instanceId = url.pathname.split("/").pop();
-			if (!instanceId) {
-				return Response.json(
-					{ error: "Instance ID required" },
-					{ status: 400 },
-				);
-			}
-
-			try {
-				const body = (await request.json()) as {
-					approved: boolean;
-					comment?: string;
-				};
-				const instance = await env.MY_WORKFLOW.get(instanceId);
-
-				await instance.sendEvent({
-					type: "user-approval",
-					payload: body,
-				});
-
-				return Response.json({
-					success: true,
-					message: "Event sent successfully",
-				});
-			} catch {
-				return Response.json(
-					{ error: "Failed to send event" },
-					{ status: 500 },
-				);
-			}
-		}
-
-		// WebSocket: Connect to workflow status updates
-		if (url.pathname === "/ws") {
-			const instanceId = url.searchParams.get("instanceId");
-			if (!instanceId) {
-				return new Response("instanceId query parameter required", {
-					status: 400,
-				});
-			}
-
-			const upgradeHeader = request.headers.get("Upgrade");
-			if (upgradeHeader !== "websocket") {
-				return new Response("Expected Upgrade: websocket", { status: 426 });
-			}
-
-			try {
-				const doId = env.WORKFLOW_STATUS.idFromName(instanceId);
-				const stub = env.WORKFLOW_STATUS.get(doId);
-				return stub.fetch(request);
-			} catch {
-				return new Response("Failed to establish WebSocket connection", {
-					status: 500,
-				});
-			}
-		}
-
-		return Response.json({ error: "Not Found" }, { status: 404 });
-	},
-} satisfies ExportedHandler<Env>;
+  async fetch(request) {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*' } });
+    }
+ 
+    try {
+      const body = await request.json();
+      const isStream = body.stream === true;
+      
+      const rawModel = body.model || 'gemini-3.1-flash-lite-preview';
+      const model = String(rawModel).replace(/^models\//, '').trim();
+      
+      const maxTokens = 8192; 
+ 
+      let systemInstructionText = "";
+      let contents = [];
+      
+      for (const msg of body.messages || []) {
+        if (msg.role === 'system') {
+          systemInstructionText += msg.content + "\n";
+        } else {
+          const mappedRole = msg.role === 'assistant' ? 'model' : 'user';
+          if (contents.length > 0 && contents[contents.length - 1].role === mappedRole) {
+            contents[contents.length - 1].parts[0].text += "\n\n" + msg.content;
+          } else {
+            contents.push({ role: mappedRole, parts: [{ text: msg.content }] });
+          }
+        }
+      }
+ 
+      if (systemInstructionText.trim() !== "") {
+        const smuggledPrompt = `[System Context/Character Definition:\n${systemInstructionText.trim()}]\n\n`;
+        if (contents.length > 0 && contents[0].role === 'user') {
+          contents[0].parts[0].text = smuggledPrompt + contents[0].parts[0].text;
+        } else {
+          contents.unshift({ role: 'user', parts: [{ text: smuggledPrompt }] });
+        }
+      }
+ 
+      const geminiPayload = {
+        contents: contents,
+        safetySettings: [
+          { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
+          { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
+          { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
+          { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }
+        ],
+        generationConfig: {
+          temperature: body.temperature || 0.8,
+          maxOutputTokens: maxTokens
+        }
+      };
+ 
+      const authHeader = request.headers.get('Authorization') || '';
+      const apiKey = authHeader.replace('Bearer ', '').trim();
+ 
+      if (isStream) {
+        const targetUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
+        const response = await fetch(targetUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(geminiPayload) });
+ 
+        // THE FIX: Catch hidden Google API errors before streaming fails
+        if (!response.ok) {
+          const errorData = await response.json();
+          const errorMsg = errorData.error?.message || "Unknown Google API Error";
+          return new Response(JSON.stringify({ error: { message: `[GOOGLE API BLOCKED IT]: ${errorMsg}` } }), { 
+            status: 400, 
+            headers: { 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json' } 
+          });
+        }
+ 
+        const { readable, writable } = new TransformStream();
+        const writer = writable.getWriter();
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder("utf-8");
+        const encoder = new TextEncoder();
+ 
+        (async () => {
+          try {
+            let buffer = "";
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              buffer += decoder.decode(value, { stream: true });
+              const lines = buffer.split('\n');
+              buffer = lines.pop(); 
+ 
+              for (const line of lines) {
+                if (line.startsWith('data: ')) {
+                  const dataStr = line.replace('data: ', '').trim();
+                  if (!dataStr) continue;
+                  try {
+                    const dataObj = JSON.parse(dataStr);
+                    let textPart = "";
+                    if (dataObj.candidates?.[0]?.content?.parts?.[0]?.text) {
+                      textPart = dataObj.candidates[0].content.parts[0].text;
+                    }
+                    if (textPart) {
+                      const chunk = {
+                        id: "chatcmpl-" + Date.now(),
+                        object: "chat.completion.chunk",
+                        created: Math.floor(Date.now() / 1000),
+                        model: model,
+                        choices: [{ index: 0, delta: { content: textPart }, finish_reason: null }]
+                      };
+                      await writer.write(encoder.encode(`data: ${JSON.stringify(chunk)}\n\n`));
+                    }
+                  } catch (e) {} 
+                }
+              }
+            }
+            await writer.write(encoder.encode("data: [DONE]\n\n"));
+            await writer.close();
+          } catch (e) {
+            await writer.abort(e);
+          }
+        })();
+ 
+        return new Response(readable, { headers: { 'Access-Control-Allow-Origin': '*', 'Content-Type': 'text/event-stream' } });
+      } else {
+         const targetUrl = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
+         const response = await fetch(targetUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(geminiPayload) });
+         
+         if (!response.ok) {
+           const errorData = await response.json();
+           const errorMsg = errorData.error?.message || "Unknown Google API Error";
+           return new Response(JSON.stringify({ error: { message: `[GOOGLE API BLOCKED IT]: ${errorMsg}` } }), { 
+             status: 400, 
+             headers: { 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json' } 
+           });
+         }
+ 
+         const data = await response.json();
+         let replyText = data.candidates?.[0]?.content?.parts?.[0]?.text || "";
+         const openaiResponse = {
+            id: "chatcmpl-" + Date.now(),
+            object: "chat.completion",
+            created: Math.floor(Date.now() / 1000),
+            model: model,
+            choices: [{ index: 0, message: { role: "assistant", content: replyText }, finish_reason: "stop" }]
+         };
+         return new Response(JSON.stringify(openaiResponse), { headers: { 'Access-Control-Allow-Origin': '*', 'Content-Type': 'application/json' } });
+      }
+    } catch (e) {
+      return new Response(JSON.stringify({ error: { message: e.message } }), { status: 500, headers: { 'Access-Control-Allow-Origin': '*' } });
+    }
+  }
+};
